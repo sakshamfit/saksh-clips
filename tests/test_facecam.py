@@ -141,7 +141,10 @@ try:
           render.geometry(1280, 720, "split"), ("split", 1920, 1075, 1670))
     check("portrait sources can keep the split framing", render.geometry(720, 1280, "split")[0], "split")
     check("portrait gameplay can still keep its webcam overlay", render.geometry(720, 1280, "gameplay")[0], "gameplay")
-    check("the streamer crop fills the upper half", "crop=250:180:980:35" in split and "scale=1080:960" in split, True)
+    check("the streamer crop is measured and fitted without center-cropping",
+          "crop=250:180:980:35" in split
+          and "scale=1080:960:force_original_aspect_ratio=decrease" in split
+          and "pad=1080:960:" in split and "boxblur=14:2" in split, True)
     check("the two equal panels are stacked", "vstack=inputs=2" in split and f"y={render.SPLIT_H - 2}" in split, True)
     check("without a webcam the split layout safely fills the screen",
           "scale=1080:1920" in render._filter("split", 1920, None) and "vstack=" not in render._filter("split", 1920, None), True)
@@ -150,6 +153,54 @@ try:
                                   "-map", "[v1]", "-frames:v", "3", "-f", "null", "-"],
                                  capture_output=True, text=True)
     check("the split filter graph renders without an FFmpeg error", graph_check.returncode, 0)
+
+    # Regression: the fitted foreground must preserve the full left/right and top/bottom edges
+    # for wide banners, portrait phone cams, and a square cam near the bottom-center.
+    def marked_split_pixels(box):
+        fx, fy, fw, fh = box
+        source = (f"color=c=0x203060:s=1280x720:r=10:d=0.5,"
+                  f"drawbox=x={fx}:y={fy}:w={fw}:h={fh}:color=0x4080C0:t=fill,"
+                  f"drawbox=x={fx}:y={fy}:w=12:h={fh}:color=0xFF0000:t=fill,"
+                  f"drawbox=x={fx + fw - 12}:y={fy}:w=12:h={fh}:color=0xFFFF00:t=fill,"
+                  f"drawbox=x={fx}:y={fy}:w={fw}:h=12:color=0x00FF00:t=fill,"
+                  f"drawbox=x={fx}:y={fy + fh - 12}:w={fw}:h=12:color=0x00FFFF:t=fill")
+        graph = render._filter("split", render.H, box, src_w=1280, src_h=720)
+        shot = subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", source,
+                               "-filter_complex", graph, "-map", "[v1]", "-frames:v", "1",
+                               "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True)
+        if shot.returncode or len(shot.stdout) != render.W * render.H * 3:
+            return None
+        def pixel(x, y):
+            i = (y * render.W + x) * 3
+            return tuple(shot.stdout[i:i + 3])
+        fit = min(render.W / fw, render.SPLIT_H / fh)
+        display_w, display_h = round(fw * fit), round(fh * fit)
+        pad_x, pad_y = (render.W - display_w) // 2, (render.SPLIT_H - display_h) // 2
+        inset = max(2, round(6 * fit))
+        return {
+            "left": pixel(pad_x + inset, pad_y + display_h // 2),
+            "right": pixel(pad_x + display_w - inset - 1, pad_y + display_h // 2),
+            "top": pixel(pad_x + display_w // 2, pad_y + inset),
+            "bottom": pixel(pad_x + display_w // 2, pad_y + display_h - inset - 1),
+            "game": pixel(render.W // 2, render.SPLIT_H + render.SPLIT_H // 2),
+        }
+
+    def marker_colors_visible(samples):
+        left, right, top, bottom = (samples[k] for k in ("left", "right", "top", "bottom"))
+        return (left[0] > 180 and left[1] < 100 and left[2] < 100
+                and right[0] > 180 and right[1] > 160 and right[2] < 100
+                and top[0] < 100 and top[1] > 160 and top[2] < 100
+                and bottom[0] < 100 and bottom[1] > 150 and bottom[2] > 150)
+
+    for label, box in (("wide top-left banner", [0, 0, 400, 200]),
+                       ("portrait top-right phone cam", [1100, 20, 180, 320]),
+                       ("square bottom-center cam", [520, 460, 240, 240])):
+        samples = marked_split_pixels(box)
+        check(f"{label} keeps all four camera edges visible", samples is not None and marker_colors_visible(samples), True)
+        game = (samples or {}).get("game", (0, 0, 0))
+        check(f"{label} still renders gameplay below the streamer",
+              samples is not None and all(abs(actual - expected) < 20
+                                          for actual, expected in zip(game, (32, 48, 96))), True)
 
     def sample_filter(src, graph, x, y):
         shot = subprocess.run(["ffmpeg", "-v", "error", "-ss", "1", "-i", src,
@@ -192,12 +243,18 @@ try:
             "edit_style": "off", "captions": False}, [], 1280, 720)
         fallback_result = render.render_clip(Path(cam), Path(work), "split-fallback", {
             "start": 0.0, "end": 4.0, "layout": "split", "edit_style": "off", "captions": False}, [], 1280, 720)
+        invalid_result = render.render_clip(Path(cam), Path(work), "split-invalid", {
+            "start": 0.0, "end": 4.0, "layout": "split", "facecam": [1200, 650, 200, 100],
+            "edit_style": "off", "captions": False}, [], 1280, 720)
     check("export keeps the requested split when a valid facecam is passed",
           (split_result["layout"], split_result["layout_requested"], split_result["layout_fallback"]),
           ("split", "split", ""))
     check("export explains when split must fall back because no webcam was found",
           (fallback_result["layout"], fallback_result["layout_requested"], "No webcam" in fallback_result["layout_fallback"]),
           ("crop", "split", True))
+    check("an out-of-source webcam box triggers a reported fallback, not a silent full-screen render",
+          (invalid_result["layout"], invalid_result["layout_requested"],
+           "No webcam" in invalid_result["layout_fallback"]), ("crop", "split", True))
 
     # the heading must not run under the webcam picture
     pip_h = 380 * 376 / 363

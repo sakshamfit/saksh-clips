@@ -436,12 +436,17 @@ PIP_BORDER = 4
 SPLIT_H = H // 2
 
 
-def _has_facecam(facecam):
-    """A usable webcam box has four finite coordinates and non-trivial width and height."""
+def _has_facecam(facecam, src_w=None, src_h=None):
+    """A usable webcam box has four finite coordinates and fits inside the source frame."""
     try:
         x, y, w, h = (float(v) for v in facecam)
-        return (len(facecam) == 4 and all(math.isfinite(v) for v in (x, y, w, h))
-                and x >= 0 and y >= 0 and w > 8 and h > 8)
+        valid = (len(facecam) == 4 and all(math.isfinite(v) for v in (x, y, w, h))
+                 and x >= 0 and y >= 0 and w > 8 and h > 8)
+        if not valid or src_w is None or src_h is None:
+            return valid
+        src_w, src_h = float(src_w), float(src_h)
+        return (math.isfinite(src_w) and math.isfinite(src_h) and src_w > 0 and src_h > 0
+                and x < src_w and y < src_h and x + w <= src_w and y + h <= src_h)
     except (TypeError, ValueError, IndexError):
         return False
 
@@ -1434,7 +1439,7 @@ def _filter(layout, fg_h, facecam=None, plan=None, src_w=None, src_h=None):
     grade = _grade_chain(plan) if applied else ""
     prefix, vpad = _jump_cut_video_prefix(plan) if applied else (f"[0:v]fps={config.OUT_FPS},setpts=PTS-STARTPTS[vin];", "[vin]")
 
-    if layout == "split" and _has_facecam(facecam):
+    if layout == "split" and _has_facecam(facecam, src_w, src_h):
         # A clean top-half streamer panel and lower-half gameplay panel; punch-ins stay on gameplay only.
         fx, fy, fw, fh = (int(round(float(v))) for v in facecam)
         if src_w and src_h:
@@ -1456,15 +1461,23 @@ def _filter(layout, fg_h, facecam=None, plan=None, src_w=None, src_h=None):
                 game_chain += "," + motion
             game_chain += grade
             cam_grade = ",eq=contrast=1.05:saturation=1.06,unsharp=3:3:0.35:3:3:0.0" if applied else ""
-            streamer_chain = (f"crop={fw}:{fh}:{fx}:{fy},scale={W}:{SPLIT_H}:force_original_aspect_ratio=increase,"
-                              f"crop={W}:{SPLIT_H},setsar=1{cam_grade}")
+            # Keep the full camera box visible in the top panel. A blurred enlargement fills the
+            # unused space, while the foreground uses `decrease` + pad so wide and portrait
+            # facecams are never center-cropped to the panel's 9:8 aspect ratio.
+            streamer_chain = (
+                f"crop={fw}:{fh}:{fx}:{fy},setsar=1,split=2[cam_bg_src][cam_fg_src];"
+                f"[cam_bg_src]scale={W}:{SPLIT_H}:force_original_aspect_ratio=increase,"
+                f"crop={W}:{SPLIT_H},boxblur=14:2,eq=brightness=-0.25:saturation=0.9[cam_bg];"
+                f"[cam_fg_src]scale={W}:{SPLIT_H}:force_original_aspect_ratio=decrease,"
+                f"pad={W}:{SPLIT_H}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1[cam_fg];"
+                f"[cam_bg][cam_fg]overlay=0:0,setsar=1{cam_grade}")
             return (prefix
                     + f"{vpad}split=2[cam0][game0];"
                     + f"[cam0]{streamer_chain}[streamer];"
                     + f"[game0]{game_chain}[game];"
                     + f"[streamer][game]vstack=inputs=2,drawbox=x=0:y={SPLIT_H - 2}:w={W}:h=4:color=white@0.9:t=fill,setsar=1[v1];")
 
-    if layout == "gameplay" and _has_facecam(facecam):
+    if layout == "gameplay" and _has_facecam(facecam, src_w, src_h):
         # Facecam-safe composition: motion & impact shake run ONLY on the gameplay layer [b]; the webcam [p]
         # stays crisp, bordered, and completely uncropped in the top-right safe margin.
         fx, fy, fw, fh = (int(v) for v in facecam)
@@ -1722,7 +1735,7 @@ def render_clip(src: Path, out_dir: Path, name: str, clip: dict, words: list, sr
     original_layout = clip.get("layout", "blur")
     requested_layout = original_layout
     layout_fallback = ""
-    if requested_layout in ("gameplay", "split") and not _has_facecam(face):
+    if requested_layout in ("gameplay", "split") and not _has_facecam(face, src_w, src_h):
         requested_layout = "crop"  # without a detectable webcam, fill the screen with the game instead
         label = LAYOUTS.get(original_layout, original_layout)
         layout_fallback = f"No webcam was detected. Full-screen gameplay was used instead of {label}."
