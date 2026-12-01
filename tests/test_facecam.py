@@ -40,9 +40,10 @@ try:
     cam = make("cam.mp4", "color=c=0xC08050:size=300x170:rate=25")
     box = facecam.detect(cam)
     check("a webcam in the top-left is found", (box or {}).get("corner"), "top-left")
-    # the border lies between two pixels, so the box is a pixel short of the drawn one
-    check("its size is right", abs((box or {}).get("w", 0) - 300) <= 1, True)
-    check("its height is right", abs((box or {}).get("h", 0) - 170) <= 1, True)
+    # Detected bounds include a small proxy-resolution safety gutter and stay clipped to source bounds.
+    check("the detected box covers the camera with a small safety gutter",
+          (box or {}).get("x") == 0 and (box or {}).get("y") == 0
+          and 300 <= (box or {}).get("w", 0) <= 316 and 170 <= (box or {}).get("h", 0) <= 186, True)
     check("it is sure of it", (box or {}).get("conf"), "high")
     detected_cam_box = [box[k] for k in ("x", "y", "w", "h")]
 
@@ -50,7 +51,8 @@ try:
     cam_br = make("cam_br.mp4", "color=c=0xC08050:size=300x170:rate=25", where="980:500")
     box = facecam.detect(cam_br)
     check("a webcam in the bottom-right is found too", (box or {}).get("corner"), "bottom-right")
-    check("its position is right", abs((box or {}).get("x", 0) - 980) <= 1, True)
+    check("its position is right and includes the camera boundary",
+          (box or {}).get("x", 9999) <= 980 and (box or {}).get("x", 9999) >= 964, True)
 
     # ---- a video with no webcam in it: nothing that stays still, so nothing is found
     plain = os.path.join(work, "plain.mp4")
@@ -69,7 +71,8 @@ try:
     box = jobs._facecam(job)
     check("the job finds the webcam for its clips", bool(box), True)
     check("the job keeps it on the job", "facecam" in job, True)
-    check("the box is the right size", abs(box[2] - 300) <= 1 and abs(box[3] - 170) <= 1, True)
+    check("the job passes through the padded camera box",
+          300 <= box[2] <= 316 and 170 <= box[3] <= 186, True)
     check("a job with no video finds no webcam", jobs._facecam({"source_path": os.path.join(work, "nope.mp4")}), None)
 
     # ---- URL jobs can be scouted before their full video download is ready. The actual clip source
@@ -90,23 +93,24 @@ try:
     sq = make("cam_sq.mp4", "color=c=0xC08050:size=360x355:rate=25", where="920:165")
     box = facecam.detect(sq)
     check("a square webcam along an edge is found", (box or {}).get("corner"), "right")
-    check("it starts where the picture starts", abs((box or {}).get("x", 0) - 920) <= 3, True)
-    check("it is as tall as the picture", abs((box or {}).get("h", 0) - 355) <= 6, True)
+    check("it starts at or just before the camera boundary", 900 <= (box or {}).get("x", 0) <= 920, True)
+    check("it covers the camera height with a small safety gutter", 355 <= (box or {}).get("h", 0) <= 371, True)
 
     # ---- one frame goes to the AI, and its answer is measured again before it is used
     def say(looked, box=None):
         return lambda jpeg: {"looked": looked, "box": box}
 
     box = facecam.detect(sq, ask=say(True, (0.71, 0.22, 0.29, 0.44)))      # rough, as a model gives it
-    check("the box the AI suggests is put onto the borders", abs((box or {}).get("x", 0) - 920) <= 3, True)
-    check("a rough box is corrected to the picture's real size", abs((box or {}).get("h", 0) - 355) <= 6, True)
+    check("the AI suggestion is snapped and padded around the camera", 900 <= (box or {}).get("x", 0) <= 920, True)
+    check("the rough AI box covers the camera height with a safety gutter",
+          355 <= (box or {}).get("h", 0) <= 371, True)
     check("it is still sure of it", (box or {}).get("conf"), "high")
     check("the AI saying there is no webcam is believed", facecam.detect(sq, ask=say(True, None)), None)
     box = facecam.detect(sq, ask=say(True, (0.02, 0.02, 0.06, 0.06)))      # a box on nothing at all
     check("a box that lands on nothing is thrown away and the search carries on",
-          abs((box or {}).get("x", 0) - 920) <= 3, True)
+          abs((box or {}).get("x", 0) - 920) <= 16, True)
     box = facecam.detect(sq, ask=say(False))                              # a model that only reads text
-    check("a model that cannot look at pictures changes nothing", abs((box or {}).get("x", 0) - 920) <= 3, True)
+    check("a model that cannot look at pictures changes nothing", abs((box or {}).get("x", 0) - 920) <= 16, True)
 
     # ---- what the model's one line is turned into
     from unittest.mock import patch
@@ -201,6 +205,81 @@ try:
         check(f"{label} still renders gameplay below the streamer",
               samples is not None and all(abs(actual - expected) < 20
                                           for actual, expected in zip(game, (32, 48, 96))), True)
+
+    # Edges alone are not enough: a box can survive while the actual face just inside it
+    # disappears in crop/scale/pad. Render face-shaped content close to all four detected
+    # boundaries, then inspect real FFmpeg output for the face fill and features. Cover source
+    # positions and camera shapes independently of the old marker-edge-only regression.
+    def render_face_content(src_w, src_h, box):
+        fx, fy, fw, fh = box
+        eye_w, eye_h = max(4, fw // 18), max(4, fh // 24)
+        eye_y = fy + int(fh * 0.34)
+        mouth_w, mouth_h = max(8, fw // 5), max(5, fh // 24)
+        mouth_x, mouth_y = fx + (fw - mouth_w) // 2, fy + int(fh * 0.68)
+        source = (f"[0:v]drawbox=x={fx}:y={fy}:w={fw}:h={fh}:color=0x506070:t=fill,"
+                  f"drawbox=x={fx + 2}:y={fy + 2}:w={fw - 4}:h={fh - 4}:color=0xF2A060:t=fill,"
+                  f"drawbox=x={fx + int(fw * 0.32)}:y={eye_y}:w={eye_w}:h={eye_h}:color=0x301820:t=fill,"
+                  f"drawbox=x={fx + int(fw * 0.68) - eye_w}:y={eye_y}:w={eye_w}:h={eye_h}:color=0x301820:t=fill,"
+                  f"drawbox=x={mouth_x}:y={mouth_y}:w={mouth_w}:h={mouth_h}:color=0x301820:t=fill[v]")
+        path = os.path.join(work, f"face-{src_w}x{src_h}.mp4")
+        made = subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i",
+                              f"color=c=0x102040:s={src_w}x{src_h}:r=25,noise=alls=40:allf=t",
+                              "-filter_complex", source, "-map", "[v]", "-frames:v", FRAMES,
+                              "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", path],
+                             capture_output=True)
+        if made.returncode:
+            return None
+        detected = facecam.detect(path)
+        if not detected:
+            return None
+        detected_box = [detected[k] for k in ("x", "y", "w", "h")]
+        dx, dy, dw, dh = detected_box
+        graph = render._filter("split", render.H, detected_box, src_w=src_w, src_h=src_h)
+        shot = subprocess.run(["ffmpeg", "-v", "error", "-i", path,
+                               "-filter_complex", graph, "-map", "[v1]", "-frames:v", "1",
+                               "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True)
+        if shot.returncode or len(shot.stdout) != render.W * render.H * 3:
+            return None
+        def pixel(x, y):
+            if not (0 <= x < render.W and 0 <= y < render.H):
+                return (0, 0, 0)
+            i = (y * render.W + x) * 3
+            return tuple(shot.stdout[i:i + 3])
+        fit = min(render.W / dw, render.SPLIT_H / dh)
+        pad_x, pad_y = (render.W - round(dw * fit)) // 2, (render.SPLIT_H - round(dh * fit)) // 2
+        def output_point(x, y):
+            return round(pad_x + (x - dx) * fit), round(pad_y + (y - dy) * fit)
+        face_samples = []
+        for x, y in ((fx + 3, fy + fh // 2), (fx + fw - 4, fy + fh // 2),
+                     (fx + fw // 2, fy + 3), (fx + fw // 2, fy + fh - 4)):
+            face_samples.append(pixel(*output_point(x, y)))
+        features = []
+        for x, y in ((fx + int(fw * 0.32) + eye_w // 2, eye_y + eye_h // 2),
+                     (fx + int(fw * 0.68) - eye_w // 2, eye_y + eye_h // 2),
+                     (mouth_x + mouth_w // 2, mouth_y + mouth_h // 2)):
+            features.append(pixel(*output_point(x, y)))
+        gameplay = pixel(render.W // 2, render.SPLIT_H + render.SPLIT_H // 2)
+        return face_samples, features, gameplay, detected
+
+    face_cases = (("wide top-left", 1920, 1080, [0, 0, 480, 270]),
+                  ("portrait top-right", 720, 1280, [500, 20, 180, 320]),
+                  ("square bottom-center", 800, 800, [260, 500, 280, 280]))
+    for label, src_w, src_h, box in face_cases:
+        rendered_face = render_face_content(src_w, src_h, box)
+        if rendered_face is None:
+            check(f"{label} face content renders in the split", False, True)
+            continue
+        face_samples, features, gameplay, detected = rendered_face
+        dx, dy, dw, dh = (detected[k] for k in ("x", "y", "w", "h"))
+        check(f"{label} detected box encloses the face content, not just synthetic box edges",
+              dx <= box[0] + 2 and dy <= box[1] + 2
+              and dx + dw >= box[0] + box[2] - 2 and dy + dh >= box[1] + box[3] - 2, True)
+        check(f"{label} face content reaches and remains visible at all four near-edge samples",
+              all(r > 150 and g > 80 and r > g + 35 and g > b + 25 for r, g, b in face_samples), True)
+        check(f"{label} facial features survive FFmpeg scaling and padding",
+              all(r < 100 and g < 100 and b < 100 for r, g, b in features), True)
+        is_face_color = gameplay[0] > 150 and gameplay[0] > gameplay[1] + 35 and gameplay[1] > gameplay[2] + 25
+        check(f"{label} keeps the gameplay panel visible", max(gameplay) > 25 and not is_face_color, True)
 
     def sample_filter(src, graph, x, y):
         shot = subprocess.run(["ffmpeg", "-v", "error", "-ss", "1", "-i", src,

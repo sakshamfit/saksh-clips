@@ -277,6 +277,16 @@ def _finish(path: str | Path, found: dict, w: int, h: int, still: np.ndarray) ->
     moving = float(np.median(inside)) if inside.size else 99.0
     # sure of it when the picture inside hardly moves while the game around it is racing
     conf = "high" if moving <= max(3.0, 0.25 * game) else "low"
+
+    # Detection works on a 320x180 proxy, then snaps to a nearby strong source edge. That edge
+    # can be a few source pixels inside the true camera boundary (especially when a face/head is
+    # flush with the frame). Keep a small source-resolution safety gutter so the later exact crop
+    # cannot shave off the content at that boundary. Clamp it: an edge-mounted camera must stay in
+    # the source, and this is deliberately much smaller than the camera box itself.
+    pad_x = max(2, int(round(2 * w / W)))
+    pad_y = max(2, int(round(2 * h / H)))
+    x0, y0 = max(0.0, x0 - pad_x), max(0.0, y0 - pad_y)
+    x1, y1 = min(float(w), x1 + pad_x), min(float(h), y1 + pad_y)
     return {"x": int(round(x0)), "y": int(round(y0)), "w": int(round(x1 - x0)), "h": int(round(y1 - y0)),
             "corner": _corner(x0, y0, x1, y1, w, h), "score": found.get("score", 0.0), "conf": conf}
 
