@@ -72,6 +72,20 @@ try:
     check("the box is the right size", abs(box[2] - 300) <= 1 and abs(box[3] - 170) <= 1, True)
     check("a job with no video finds no webcam", jobs._facecam({"source_path": os.path.join(work, "nope.mp4")}), None)
 
+    # ---- URL jobs can be scouted before their full video download is ready. The actual clip source
+    # is available by render time, and must be used to resolve the selected split layout.
+    url_job = {"source": {"type": "url"}, "source_path": ""}
+    url_clip = {"layout": "split"}
+    with patch.object(jobs, "_facecam_path", return_value=detected_cam_box) as detect:
+        attached = jobs._attach_render_facecam(url_job, url_clip, Path(cam))
+    check("split rendering retries facecam detection against its actual source", attached, detected_cam_box)
+    check("the detected webcam is attached to the clip", url_clip.get("facecam"), detected_cam_box)
+    check("full-source detection is cached on the job", url_job.get("facecam"), detected_cam_box)
+    check("an existing facecam is reused without another scan",
+          jobs._attach_render_facecam(url_job, {"layout": "split"}, Path(cam)), detected_cam_box)
+    check("non-camera layouts do not trigger a facecam scan",
+          jobs._attach_render_facecam({}, {"layout": "blur"}, Path(cam)), None)
+
     # ---- a webcam that is square and runs along one edge, not into a corner
     sq = make("cam_sq.mp4", "color=c=0xC08050:size=360x355:rate=25", where="920:165")
     box = facecam.detect(sq)

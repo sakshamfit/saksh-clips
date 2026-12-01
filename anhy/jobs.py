@@ -421,6 +421,12 @@ def render_one(job, clip, words):
         src = Path(clip["src"]) if clip.get("src") else Path(job["source_path"])
         if not clip.get("src"):
             clip["end"] = min(clip["end"], job["duration"])
+        # For URL videos the initial scouting pass can finish before the background full-video
+        # download does. At that point source_path is still empty, so the earlier per-job facecam
+        # lookup cannot run. Resolve the webcam against the actual render source here (a downloaded
+        # full video, or the fetched piece for long videos) before render_clip decides whether split
+        # must fall back to full-screen crop. Otherwise a requested 50/50 split silently becomes full frame.
+        _attach_render_facecam(job, clip, src)
         local = dict(clip, start=clip["start"] - off, end=clip["end"] - off, hook=roman.to_roman(clip.get("hook") or ""),
                      edit_beats=[t - off for t in clip.get("edit_beats", []) if isinstance(t, (int, float))])
         # The editing accents still need timestamps when on-screen captions have been turned off.
@@ -577,6 +583,26 @@ def _facecam_path(path) -> list | None:
     if not box or box.get("conf") != "high":
         return None
     return [box["x"], box["y"], box["w"], box["h"]]
+
+
+def _attach_render_facecam(job: dict, clip: dict, src: Path) -> list | None:
+    """Resolve a requested camera layout against the file that will actually be rendered.
+
+    URL jobs may not have a downloaded source_path when clips are first selected. The source passed
+    here is guaranteed to exist: either the completed full download or the fetched clip piece.
+    """
+    if clip.get("layout") not in ("gameplay", "split"):
+        return None
+    existing = clip.get("facecam") or job.get("facecam")
+    if render._has_facecam(existing):
+        clip["facecam"] = existing
+        return existing
+    found = _facecam_path(src)
+    if found:
+        clip["facecam"] = found
+        if not clip.get("src"):
+            job["facecam"] = found
+    return found
 
 
 def _facecam(job) -> list | None:
