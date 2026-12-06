@@ -205,6 +205,15 @@ try:
           (asks[0] is brain.look_for_facecam, asks[1], second.get("facecam")),
           (True, None, [100, 30, 300, 200]))
     check("live facecam retries stop once the camera is found", s.facecam_attempts, 2)
+    check("live saves the corrected detector version", s.job.get("facecam_version"),
+          live.facecam.DETECTION_VERSION)
+    resumed = live.Session(s.job, dict(creators.DEFAULTS))
+    check("resumed live sessions reuse a corrected camera box", resumed.facecam_box,
+          [100, 30, 300, 200])
+    s.job.pop("facecam_version")
+    resumed = live.Session(s.job, dict(creators.DEFAULTS))
+    check("resumed live sessions discard old potentially nose-level camera boxes",
+          resumed.facecam_box, None)
 finally:
     live.subprocess.Popen = real_popen
     live.facecam.detect = real_facecam_detect
