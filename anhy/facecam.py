@@ -31,6 +31,8 @@ from pathlib import Path
 
 import numpy as np
 
+DETECTION_VERSION = 2     # older saved boxes may start inside the face
+
 W, H = 320, 180            # the picture is looked at small: only the lines matter
 MAX_FRAMES = 24            # frames spread through the video
 MIN_SIZE = 0.12            # the smallest a webcam may be, as a part of the width or height
@@ -183,6 +185,22 @@ def _local(vpeaks, hpeaks, still, light):
     return sorted(out, key=lambda c: c["key"], reverse=True)
 
 
+def _with_headroom(found: dict, candidates: list[dict]) -> dict:
+    """Prefer the enclosing camera over a stronger horizontal line inside it.
+
+    A desk, shirt or nose-level lighting change can be stronger than the actual top
+    border. Both rectangles pass the camera checks, so border strength alone would
+    discard the forehead. Only extend upwards along the same sides and bottom;
+    never borrow an unrelated panel or move the top down to make the box fit.
+    """
+    enclosing = [c for c in candidates
+                 if abs(c["x"] - found["x"]) <= 2
+                 and abs(c["x1"] - found["x1"]) <= 2
+                 and abs(c["y1"] - found["y1"]) <= 2
+                 and c["y"] <= found["y"]]
+    return min(enclosing, key=lambda c: c["y"]) if enclosing else found
+
+
 def _overlap(a, box) -> float:
     """How much two boxes cover the same ground: 1 when they are the same, 0 when they do not touch."""
     ax0, ay0, ax1, ay1 = a["x"], a["y"], a["x1"], a["y1"]
@@ -240,7 +258,13 @@ def _snap(path: str | Path, box, w: int, h: int, span: float = 0.0):
         return _best(profile, approx, spread)
 
     x0, y0, x1, y1 = box
-    return (line(col, x0 * fw / W, 0, fw), line(row, y0 * fh / H, 0, fh),
+    # Small inward corrections are covered by _finish's two-proxy-pixel gutter.
+    # A larger jump can be a nose/eye line, not the top border: keep the headroom.
+    top = y0 * fh / H
+    snapped_top = line(row, top, 0, fh)
+    if snapped_top > top + 2 * fh / H:
+        snapped_top = top
+    return (line(col, x0 * fw / W, 0, fw), snapped_top,
             line(col, x1 * fw / W, fw, fw), line(row, y1 * fh / H, fh, fh))
 
 
@@ -368,10 +392,10 @@ def detect(path: str | Path, ask=None) -> dict | None:
         # matches none of them is its own box measured and used.
         match = max(found, key=lambda c: _overlap(c, hinted)) if found else None
         if match and _overlap(match, hinted) >= MATCH:
-            return _finish(path, match, w, h, still)
+            return _finish(path, _with_headroom(match, found), w, h, still)
         seen = _seen(path, hinted, w, h, still, light)
         if seen:
             return seen
     if not found:
         return None
-    return _finish(path, found[0], w, h, still)
+    return _finish(path, _with_headroom(found[0], found), w, h, still)

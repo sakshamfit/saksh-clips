@@ -487,6 +487,9 @@ A streamer often puts a small picture of their own webcam in a corner of the str
 Is the streamer's own face on this frame? A real person, filmed by a camera, sitting in a room. Not a
 character in the game, not a picture inside a game menu, not someone in a video the game is playing.
 
+Mark the entire webcam picture, not just the face or the bright lower part of it. Include the top of
+the head, hair, forehead and eyes, even when that upper area is dark. Never start the box at the nose.
+
 Answer in one line and nothing else:
   CAM x=..% y=..% w=..% h=..%     the webcam picture, as parts of the whole frame; x,y is its top left corner
   NO CAM                         there is no webcam on this frame"""

@@ -160,7 +160,8 @@ class Session:
         self.spikes = 0
         self.game = ""                # which game this stream is, when it can be told
         saved_facecam = job.get("facecam")
-        self.facecam_box = list(saved_facecam) if render._has_facecam(saved_facecam) else None
+        self.facecam_box = (list(saved_facecam) if render._has_facecam(saved_facecam)
+                            and job.get("facecam_version") == facecam.DETECTION_VERSION else None)
         self.facecam_attempts = 0       # a missed first clip must not lock every later clip to full-screen crop
         self.ai_busy = 0.0            # when the AI check now running was started, 0 when none is
 
@@ -197,6 +198,7 @@ class Session:
         if not box or box.get("conf") != "high":
             return None
         self.job["facecam"] = [box["x"], box["y"], box["w"], box["h"]]
+        self.job["facecam_version"] = facecam.DETECTION_VERSION
         return self.job["facecam"]
 
     # ---------------------------------------------------------------- the game this stream is

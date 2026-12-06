@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 os.environ["ANHY_DATA"] = tempfile.mkdtemp(prefix="pc-facecam-")
 sys.path.insert(0, ".")
+import numpy as np
 from anhy import facecam, render
 fails = []
 def check(n, got, want=True):
@@ -54,6 +55,32 @@ try:
     check("its position is right and includes the camera boundary",
           (box or {}).get("x", 9999) <= 980 and (box or {}).get("x", 9999) >= 964, True)
 
+    # Regression: the bright lower half makes a stronger horizontal edge than the real
+    # camera top. The old ranking picked y=300 (nose level), losing 180 pixels of head.
+    headcam = os.path.join(work, "dark-forehead.mp4")
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i",
+                    "color=c=0x404050:s=1280x720:r=25,noise=alls=80:allf=t",
+                    "-f", "lavfi", "-i",
+                    "color=c=0x101020:s=360x400:r=25,"
+                    "drawbox=x=0:y=180:w=360:h=220:color=0xC08050:t=fill,"
+                    "drawbox=x=160:y=20:w=40:h=24:color=lime:t=fill",
+                    "-filter_complex", "[0:v][1:v]overlay=920:120[v]", "-map", "[v]",
+                    "-frames:v", FRAMES, "-c:v", "libx264", "-preset", "ultrafast",
+                    "-pix_fmt", "yuv420p", headcam], check=True)
+    head_box = facecam.detect(headcam)
+    check("a stronger nose-level edge must not replace the actual camera top",
+          head_box is not None and head_box["y"] <= 120
+          and head_box["y"] + head_box["h"] >= 520 and head_box["conf"] == "high")
+    # Even a model that suggests only the bright lower half must get the enclosing camera.
+    hinted_head = facecam.detect(headcam, ask=lambda jpeg: {
+        "looked": True, "box": (920 / 1280, 300 / 720, 360 / 1280, 220 / 720)})
+    check("an AI hint at nose level is expanded upwards to include the head",
+          hinted_head is not None and hinted_head["y"] <= 120)
+    with patch.object(facecam, "_full_frame", return_value=np.vstack([
+            np.zeros((100, 320)), np.full((80, 320), 255)])):
+        snapped = facecam._snap("unused", (230, 90, 320, 170), 320, 180, span=0.12)
+    check("source edge refinement never moves the top down into a face", snapped[1] <= 90)
+
     # ---- a video with no webcam in it: nothing that stays still, so nothing is found
     plain = os.path.join(work, "plain.mp4")
     subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", NOISE, "-frames:v", FRAMES,
@@ -88,6 +115,15 @@ try:
           jobs._attach_render_facecam(url_job, {"layout": "split"}, Path(cam)), detected_cam_box)
     check("non-camera layouts do not trigger a facecam scan",
           jobs._attach_render_facecam({}, {"layout": "blur"}, Path(cam)), None)
+
+    stale_job = {"source_path": cam, "facecam": [0, 85, 300, 85]}
+    stale_clip = {"layout": "split", "facecam": [0, 85, 300, 85]}
+    with patch.object(jobs, "_facecam_path", return_value=detected_cam_box) as detect:
+        jobs._attach_render_facecam(stale_job, stale_clip, Path(cam))
+        check("re-rendering an old clip remeasures a cached nose-level crop", detect.call_count, 1)
+        check("re-render replaces the old cropped box", stale_clip["facecam"], detected_cam_box)
+        jobs._attach_render_facecam(stale_job, stale_clip, Path(cam))
+        check("the corrected camera is cached after one refresh", detect.call_count, 1)
 
     # ---- a webcam that is square and runs along one edge, not into a corner
     sq = make("cam_sq.mp4", "color=c=0xC08050:size=360x355:rate=25", where="920:165")
@@ -289,6 +325,27 @@ try:
             return None
         i = (y * render.W + x) * 3
         return tuple(shot.stdout[i:i + 3])
+
+    if head_box:
+        full_head = [head_box[k] for k in ("x", "y", "w", "h")]
+        dx, dy, dw, dh = full_head
+        for layout in ("split", "gameplay"):
+            if layout == "split":
+                fit = min(render.W / dw, render.SPLIT_H / dh)
+                px = round((render.W - dw * fit) / 2 + (1100 - dx) * fit)
+                py = round((render.SPLIT_H - dh * fit) / 2 + (152 - dy) * fit)
+            else:
+                pip_h = max(2, int(round(render.PIP_W * dh / dw / 2)) * 2)
+                px = round(render.W - render.PIP_MARGIN - render.PIP_W - render.PIP_BORDER
+                           + (1100 - dx) * render.PIP_W / dw)
+                py = round(render.PIP_MARGIN + render.PIP_BORDER + (152 - dy) * pip_h / dh)
+            for label, plan in (("plain", None), ("edited", {
+                    "applied": True, "beats": [], "motion": [], "style": "pro"})):
+                graph = render._filter(layout, render.H, full_head, plan=plan, src_w=1280, src_h=720)
+                forehead = sample_filter(headcam, graph, px, py)
+                check(f"{label} {layout} export keeps the forehead above the strong nose-level edge visible",
+                      forehead is not None and forehead[1] > 150
+                      and forehead[1] > forehead[0] + 60 and forehead[1] > forehead[2] + 60)
 
     # Real exported frames, not just a filter string: the top panel is the detected orange camera;
     # the lower panel and gameplay background remain the changing game.

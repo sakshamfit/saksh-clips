@@ -593,15 +593,20 @@ def _attach_render_facecam(job: dict, clip: dict, src: Path) -> list | None:
     """
     if clip.get("layout") not in ("gameplay", "split"):
         return None
-    existing = clip.get("facecam") or job.get("facecam")
-    if render._has_facecam(existing):
-        clip["facecam"] = existing
-        return existing
+    for owner in (clip, job):
+        existing = owner.get("facecam")
+        if (render._has_facecam(existing)
+                and owner.get("facecam_version") == facecam.DETECTION_VERSION):
+            clip["facecam"] = existing
+            clip["facecam_version"] = facecam.DETECTION_VERSION
+            return existing
     found = _facecam_path(src)
     if found:
         clip["facecam"] = found
+        clip["facecam_version"] = facecam.DETECTION_VERSION
         if not clip.get("src"):
             job["facecam"] = found
+            job["facecam_version"] = facecam.DETECTION_VERSION
     return found
 
 
@@ -615,6 +620,7 @@ def _facecam(job) -> list | None:
     found = _facecam_path(job.get("source_path"))
     if found:
         job["facecam"] = found
+        job["facecam_version"] = facecam.DETECTION_VERSION
     return found
 
 
